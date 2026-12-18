@@ -228,6 +228,19 @@ $("go").onclick = async () => {
   if (!stream) await startCam();
   listening = !listening; $("go").textContent = listening ? "Stop" : "Listen"; $("go").classList.toggle("on", listening); status();
 };
+// Capture a short burst of frames and send them to the CLI for Claude to read (do the tracking).
+async function askClaude() {
+  if (!stream) { $("st").textContent = "start the camera first"; return; }
+  $("st").textContent = "capturing for Claude…";
+  const c = document.createElement("canvas"), g = c.getContext("2d"); c.width = v.videoWidth; c.height = v.videoHeight;
+  const frames = [];
+  for (let i = 0; i < 6; i++) { g.drawImage(v, 0, 0, c.width, c.height); frames.push(c.toDataURL("image/jpeg", 0.7)); await new Promise((r) => setTimeout(r, 200)); }
+  try { const r = await fetch("frames", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode, frames }) });
+    if (r.ok && !cliUp) { cliUp = true; pollCorrections(); }
+    $("st").textContent = r.ok ? "sent to Claude — ask Claude to look" : "no CLI (open via localhost)";
+  } catch { $("st").textContent = "no CLI connected (open the app from the lipkit CLI)"; }
+}
+$("ask").onclick = askClaude;
 $("gear").onclick = () => $("panel").classList.add("open");
 $("close").onclick = () => $("panel").classList.remove("open");
 // Send to the lipkit CLI if the app is being served by it (same origin /session); else download a file.

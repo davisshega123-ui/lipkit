@@ -1,230 +1,240 @@
-// lipkit: phone lip reader. Camera -> MediaPipe mouth crop -> Auto-AVSR (ONNX, on this phone) -> optional small local LLM smoothing.
+// lipkit shell: three on-device modes (lips, hand, keyboard), live visualizers, and a
+// session recorder you export for Claude to review. No live AI, no key, no bill.
 import { FaceLandmarker, FilesetResolver, DrawingUtils } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
-import * as ort from "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.mjs";
-
-ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
-ort.env.wasm.numThreads = 1; // GitHub Pages cannot send the headers threads need
+import { HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+import * as lip from "./lip.js";
+import { initHands, solveHomography, applyH, TapDetector, THUMB_TIP } from "./hand.js";
+import { Recorder } from "./recorder.js";
 
 const $ = (id) => document.getElementById(id);
-const v = $("v"), ov = $("ov"), st = $("st");
-const FPS = 25, SIDE = 88, MOUTH_SCALE = 1.75; // model frame rate, crop size, crop side / mouth width (tune on real video)
-const PRE = 6, MIN_FRAMES = 12, MAX_FRAMES = 200, END_PAUSE = 700; // frames kept before speech, shortest/longest utterance, ms of stillness that ends one
-const SOS_EOS = 5048;
+const v = $("v"), ov = $("ov"), FPS = 25;
+const rec = new Recorder();
 
-let lmk, stream = null, enc = null, dec = null, tokens = null, llm = null;
-let facing = "user", mode = localStorage.mode || "clean", listening = false, camBusy = false, busy = "";
-let mv = 0, prevGeo = null, lastMove = 0, lastSample = 0, moveRun = 0;
-let pre = [], utt = null, queue = [];
+let mode = localStorage.mode || "lips", facing = "user", overlay = localStorage.overlay === "1";
+let stream = null, faceLmk = null, handLmk = null, listening = false, camBusy = false, busy = "";
 
-// ---------- model storage (IndexedDB keeps the 300 MB file on the phone) ----------
-const idb = () => new Promise((res, rej) => { const r = indexedDB.open("lipkit", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-const kv = async (mode, fn) => { const d = await idb(); return new Promise((res, rej) => { const t = d.transaction("kv", mode), q = fn(t.objectStore("kv")); t.oncomplete = () => res(q?.result); t.onerror = () => rej(t.error); }); };
+// ---------- lips state ----------
+const LIP = { pre: [], utt: null, queue: [], working: false, mv: 0, prevGeo: null, lastMove: 0, lastSample: 0, run: 0 };
+const PRE = 6, MIN_FRAMES = 12, MAX_FRAMES = 200, END_PAUSE = 700;
 
-async function loadModel(blob) {
-  busy = "loading model…"; caption();
-  const hl = new DataView(await blob.slice(0, 8).arrayBuffer());
-  if (new TextDecoder().decode(await blob.slice(0, 4).arrayBuffer()) !== "LIPM") throw new Error("not a lipmodel.bin file");
-  const n = hl.getUint32(4, true), meta = JSON.parse(await blob.slice(8, 8 + n).text()), base = 8 + n;
-  const part = async ([o, l]) => new Uint8Array(await blob.slice(base + o, base + o + l).arrayBuffer());
-  const opts = { executionProviders: ["wasm"], graphOptimizationLevel: "all" };
-  enc = await ort.InferenceSession.create(await part(meta.enc), opts);
-  dec = await ort.InferenceSession.create(await part(meta.dec), opts);
-  tokens = meta.tokens;
-  $("mstat").innerHTML = "<small>model loaded ✓ (stays on this phone)</small>";
-  busy = "";
+// ---------- hand state ----------
+let H = JSON.parse(localStorage.handCal || "null");          // homography, from 4 corners
+let calib = null;                                             // {pts:[]} while calibrating
+const tap = new TapDetector();
+
+// ---------- keyboard state ----------
+const KEY = { win: [], lastWin: 0 };
+const ROWS = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
+
+function setMode(m) {
+  mode = m; localStorage.mode = m;
+  for (const b of $("tabs").children) b.setAttribute("aria-selected", b.dataset.mode === m);
+  $("vizPhone").classList.toggle("show", m === "hand");
+  $("vizKbd").classList.toggle("show", m === "key");
+  $("banner").style.display = "none";
+  status();
 }
 
-// ---------- mouth crop in the shape the model was trained on ----------
-const cc = document.createElement("canvas"); cc.width = cc.height = SIDE;
-const cx = cc.getContext("2d", { willReadFrequently: true });
-function mouthCrop(lm, w, h) {
-  const a = [lm[61].x * w, lm[61].y * h], b = [lm[291].x * w, lm[291].y * h];
-  const mx = (lm[13].x + lm[14].x + lm[61].x + lm[291].x) / 4 * w, my = (lm[13].y + lm[14].y + lm[61].y + lm[291].y) / 4 * h;
-  const mw = Math.hypot(b[0] - a[0], b[1] - a[1]), ang = Math.atan2(b[1] - a[1], b[0] - a[0]), k = SIDE / (mw * MOUTH_SCALE);
-  cx.setTransform(1, 0, 0, 1, 0, 0); cx.clearRect(0, 0, SIDE, SIDE);
-  cx.translate(SIDE / 2, SIDE / 2); cx.rotate(-ang); cx.scale(k, k); cx.translate(-mx, -my);
-  cx.drawImage(v, 0, 0);
-  const px = cx.getImageData(0, 0, SIDE, SIDE).data, g = new Float32Array(SIDE * SIDE);
-  for (let i = 0; i < g.length; i++) g[i] = ((0.299 * px[4 * i] + 0.587 * px[4 * i + 1] + 0.114 * px[4 * i + 2]) / 255 - 0.421) / 0.165;
-  return g;
-}
-function showCrop(g) {
-  const c = $("crop").getContext("2d"), im = c.createImageData(SIDE, SIDE);
-  for (let i = 0; i < g.length; i++) { const x = Math.max(0, Math.min(255, (g[i] * 0.165 + 0.421) * 255)); im.data.set([x, x, x, 255], 4 * i); }
-  c.putImageData(im, 0, 0);
-}
-
-// ---------- recognition ----------
-const word = (t) => t.replace(/▁/g, " ").replace(/<[^>]*>/g, "").trim();
-async function recognize(frames) {
-  const T = frames.length, x = new Float32Array(T * SIDE * SIDE);
-  frames.forEach((f, i) => x.set(f, i * SIDE * SIDE));
-  const r = await enc.run({ video: new ort.Tensor("float32", x, [1, 1, T, SIDE, SIDE]) });
-  // attention decoder, greedy (the model's main output)
-  const seq = [SOS_EOS], maxLen = Math.min(120, Math.ceil(T * 0.8) + 8);
-  let done = false;
-  for (let s = 0; s < maxLen && !done; s++) {
-    const o = await dec.run({ tgt: new ort.Tensor("int64", BigInt64Array.from(seq.map(BigInt)), [1, seq.length]), memory: r.enc });
-    const lp = o.logp.data; let best = 1;
-    for (let k = 2; k < lp.length; k++) if (lp[k] > lp[best]) best = k;
-    if (best === SOS_EOS) done = true; else seq.push(best);
-    const n = seq.length; if (n > 8 && seq.slice(-3).join() === seq.slice(-6, -3).join()) break; // stuck repeating
-  }
-  let text = word(seq.slice(1).map((i) => tokens[i]).join(""));
-  if (!done) { // decoder never finished: fall back to the CTC head
-    const c = r.ctc.data, V = 5049, ids = []; let p = -1;
-    for (let t = 0; t < T; t++) { let b = 0; for (let k = 1; k < V; k++) if (c[t * V + k] > c[t * V + b]) b = k; if (b !== 0 && b !== p) ids.push(b); p = b; }
-    text = word(ids.map((i) => tokens[i]).join(""));
-  }
-  return text.toLowerCase();
-}
-
-// ---------- optional small local LLM to smooth errors ----------
-async function smooth(text) {
-  if (!$("smooth").checked || !text) return text;
-  try {
-    if (!llm) {
-      $("sstat").textContent = "downloading small AI (once)…";
-      const { pipeline } = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2/+esm");
-      llm = await pipeline("text-generation", "HuggingFaceTB/SmolLM2-135M-Instruct", { dtype: "int8", device: "wasm" });
-      $("sstat").textContent = "small AI ready";
-    }
-    const msg = [{ role: "system", content: "You fix lip-reading transcripts. Fix obvious wrong words so the sentence makes sense. Change as little as possible. Reply with the sentence only." }, { role: "user", content: text }];
-    const out = (await llm(msg, { max_new_tokens: 40, do_sample: false }))[0].generated_text.at(-1).content.trim().toLowerCase().replace(/[^a-z' ]/g, "");
-    const a = text.split(/\s+/), b = out.split(/\s+/);
-    return out && Math.abs(a.length - b.length) <= 2 && editRatio(a, b) <= 0.4 ? out : text; // reject rewrites
-  } catch (e) { $("sstat").textContent = "small AI unavailable: " + e.message; return text; }
-}
-function editRatio(a, b) {
-  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
-  for (let j = 1; j <= b.length; j++) d[0][j] = j;
-  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-  return d[a.length][b.length] / Math.max(a.length, 1);
-}
-
-let working = false;
-async function pump() {
-  if (working) return; working = true;
-  while (queue.length) {
-    busy = "reading…"; caption();
-    try {
-      const raw = await recognize(queue.shift()), fixed = await smooth(raw);
-      if (fixed) { $("last").textContent = $("live").textContent; $("live").textContent = fixed; const p = document.createElement("p"); p.textContent = fixed + (fixed !== raw ? `  (raw: ${raw})` : ""); $("out").prepend(p); }
-    } catch (e) { st.textContent = "error: " + e.message; }
-  }
-  busy = ""; working = false; caption();
-}
-
-// ---------- per-frame loop: sample at 25 fps, split into utterances by mouth stillness ----------
-function onFrame(g, geo, now) {
-  if (!listening || !enc) return;
-  if (g) {
-    if (prevGeo) mv = 0.5 * mv + 0.5 * (Math.abs(geo[0] - prevGeo[0]) + Math.abs(geo[1] - prevGeo[1]) + Math.abs(geo[2] - prevGeo[2]));
-    prevGeo = geo;
-  }
-  const moving = mv > $("thr").value / 1000;
-  if (moving) lastMove = now;
-  if (now - lastSample < 1000 / FPS - 2 || !g) return;
-  lastSample = now;
-  if (mode === "tracking") showCrop(g);
-  if (!utt) {
-    pre.push(g); if (pre.length > PRE) pre.shift();
-    moveRun = moving ? moveRun + 1 : 0;
-    if (moveRun >= 3) { utt = { frames: [...pre], t0: now }; pre = []; }
-  } else {
-    utt.frames.push(g);
-    if (now - lastMove > END_PAUSE || utt.frames.length >= MAX_FRAMES) {
-      const f = utt.frames.slice(0, Math.max(MIN_FRAMES, utt.frames.length - Math.round(END_PAUSE / (1000 / FPS)) + 4));
-      utt = null; moveRun = 0;
-      if (f.length >= MIN_FRAMES) { queue.push(f); pump(); }
-    }
-  }
-  caption();
-}
-
-function caption() {
-  if (!lmk) st.textContent = camBusy ? "starting camera…" : "tap Start";
+// ---------- status / captions ----------
+function status() {
+  const st = $("st");
+  if (!faceLmk && !handLmk) st.textContent = camBusy ? "starting camera…" : "tap Start";
   else if (busy) st.textContent = busy;
   else if (!listening) st.textContent = "tap Listen";
-  else if (!enc) st.textContent = "no model: open ⚙ and pick lipmodel.bin";
-  else st.textContent = utt ? "hearing lips…" : mode === "tracking" ? `still  motion ${mv.toFixed(3)}` : "";
+  else if (mode === "lips") st.textContent = lip.ready() ? (LIP.utt ? "reading lips…" : "watching") : "no lip model — open ⚙";
+  else if (mode === "hand") st.textContent = H ? "tracking thumb" : "not calibrated — open ⚙";
+  else st.textContent = "watching for typing cues";
+  $("recStat") && ($("recStat").textContent = `${rec.session.events.length} events recorded`);
 }
 
-function draw(res) { // "tracking" mode: show what the computer sees
+// ================= LIPS =================
+async function pumpLips() {
+  if (LIP.working) return; LIP.working = true;
+  while (LIP.queue.length) {
+    busy = "reading…"; status();
+    try {
+      const { text, conf, fallback, trace } = await lip.recognize(LIP.queue.shift(), { trace: true });
+      rec.log("lips", "utterance", { text, conf: +conf.toFixed(3), frames: trace ? undefined : 0, fallback, steps: trace });
+      if (text) { $("last").textContent = $("live").textContent; $("live").textContent = text; add(`"${text}" (${conf.toFixed(2)})`); }
+    } catch (e) { $("st").textContent = "error: " + e.message; }
+  }
+  busy = ""; LIP.working = false; status();
+}
+function lipsFrame(lm, w, h, now) {
+  const face = Math.hypot((lm[234].x - lm[454].x) * w, (lm[234].y - lm[454].y) * h);
+  const d = (i, j) => Math.hypot((lm[i].x - lm[j].x) * w, (lm[i].y - lm[j].y) * h) / face;
+  const geo = [d(13, 14), d(61, 291), d(0, 17)];
+  if (LIP.prevGeo) LIP.mv = 0.5 * LIP.mv + 0.5 * (Math.abs(geo[0] - LIP.prevGeo[0]) + Math.abs(geo[1] - LIP.prevGeo[1]) + Math.abs(geo[2] - LIP.prevGeo[2]));
+  LIP.prevGeo = geo;
+  const moving = LIP.mv > $("thr").value / 1000;
+  if (moving) LIP.lastMove = now;
+  if (now - LIP.lastSample < 1000 / FPS - 2 || !lip.ready()) return;
+  LIP.lastSample = now;
+  const g = lip.mouthCrop(v, lm, w, h);
+  if (overlay) $("crop").getContext("2d").putImageData(lip.cropToImageData(g), 0, 0);
+  if (!LIP.utt) {
+    LIP.pre.push(g); if (LIP.pre.length > PRE) LIP.pre.shift();
+    LIP.run = moving ? LIP.run + 1 : 0;
+    if (LIP.run >= 3) { LIP.utt = [...LIP.pre]; LIP.pre = []; }
+  } else {
+    LIP.utt.push(g);
+    if (now - LIP.lastMove > END_PAUSE || LIP.utt.length >= MAX_FRAMES) {
+      const f = LIP.utt.slice(0, Math.max(MIN_FRAMES, LIP.utt.length - Math.round(END_PAUSE / (1000 / FPS)) + 4));
+      LIP.utt = null; LIP.run = 0;
+      if (f.length >= MIN_FRAMES) { LIP.queue.push(f); pumpLips(); }
+    }
+  }
+}
+
+// ================= HAND =================
+function handFrame(hand, now) {
+  const p = $("phone"), pw = p.clientWidth, ph = p.clientHeight;
+  if (p.width !== pw) { p.width = pw; p.height = ph; }
+  const g = p.getContext("2d"); g.clearRect(0, 0, pw, ph);
+  if (!hand) { tap.push(null, now); return; }
+  const t = hand[THUMB_TIP], src = [t.x, t.y];                 // normalized video coords
+  if (!H) return;                                             // need calibration first
+  let [x, y] = applyH(H, src);                                 // phone 0..1
+  x = Math.max(0, Math.min(1, x)); y = Math.max(0, Math.min(1, y));
+  // live dot
+  g.fillStyle = "rgba(255,255,255,.85)"; g.beginPath(); g.arc(x * pw, y * ph, 9, 0, 7); g.fill();
+  g.strokeStyle = "rgba(255,255,255,.3)"; g.beginPath(); g.arc(x * pw, y * ph, 18, 0, 7); g.stroke();
+  const hit = tap.push([x, y], now);
+  if (hit) {
+    rec.log("hand", "tap", { mapped: [+x.toFixed(3), +y.toFixed(3)], raw: [+src[0].toFixed(3), +src[1].toFixed(3)], conf: 0.6 });
+    ripple(g, x * pw, y * ph, pw);
+    $("live").textContent = `tap (${x.toFixed(2)}, ${y.toFixed(2)})`;
+    add(`tap (${x.toFixed(2)}, ${y.toFixed(2)})`);
+  }
+}
+function ripple(g, x, y, pw) { // quick expanding flash
+  let r = 10; const id = setInterval(() => { g.strokeStyle = `rgba(120,160,255,${1 - r / 60})`; g.beginPath(); g.arc(x, y, r, 0, 7); g.stroke(); if ((r += 6) > 60) clearInterval(id); }, 16); }
+
+// ================= KEYBOARD =================
+function buildKbd() {
+  const k = $("kbd"); if (k.children.length) return;
+  for (const row of ROWS) { const r = document.createElement("div"); r.className = "krow"; for (const c of row) { const d = document.createElement("div"); d.className = "key"; d.textContent = c; d.dataset.k = c; r.append(d); } k.append(r); }
+}
+function keyFrame(lm, now) {
+  // visibility score: can we even see eyes + is a hand moving over a keyboard? On a selfie cam
+  // this is almost always too low — we say so honestly instead of inventing text.
+  const openL = Math.abs(lm[159].y - lm[145].y), openR = Math.abs(lm[386].y - lm[374].y);
+  KEY.win.push(openL + openR);
+  if (now - KEY.lastWin < 1500) return;
+  KEY.lastWin = now;
+  const span = KEY.win.length ? Math.max(...KEY.win) - Math.min(...KEY.win) : 0;  // eye movement range
+  KEY.win = [];
+  const visibility = Math.min(1, span * 20) * 0.3;           // honest cap: eye-reflection keystrokes are not readable from a phone cam
+  const enough = visibility >= 0.15;
+  rec.log("key", "window", { visibility: +visibility.toFixed(3), decision: enough ? "attempted" : "skipped", reason: enough ? "" : "not enough data / visibility for keystrokes" });
+  const b = $("banner");
+  if (!enough) { b.style.display = "block"; b.textContent = "Not enough data / visibility to read typing. (On-device, this is expected — the file you save notes it so Claude can confirm.)"; }
+  else { b.style.display = "none"; }
+}
+
+// ================= overlay drawing =================
+function drawOverlay(face, hand) {
   if (ov.width !== v.videoWidth) { ov.width = v.videoWidth; ov.height = v.videoHeight; }
-  const g = ov.getContext("2d");
-  g.clearRect(0, 0, ov.width, ov.height);
-  $("crop").style.display = mode === "tracking" ? "block" : "none";
-  if (mode !== "tracking" || !res.faceLandmarks.length) return;
-  const du = new DrawingUtils(g), lm = res.faceLandmarks[0];
-  du.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_TESSELATION, { color: "#ffffff30", lineWidth: 1 });
-  du.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_FACE_OVAL, { color: "#8cf", lineWidth: 2 });
-  du.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_LIPS, { color: "#0f8", lineWidth: 3 });
+  const g = ov.getContext("2d"); g.clearRect(0, 0, ov.width, ov.height);
+  $("crop").style.display = overlay && mode === "lips" ? "block" : "none";
+  if (!overlay) return;
+  const du = new DrawingUtils(g);
+  if (face?.faceLandmarks.length && mode !== "hand") {
+    const lm = face.faceLandmarks[0];
+    du.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_TESSELATION, { color: "#ffffff22", lineWidth: 1 });
+    du.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_LIPS, { color: "#6aa3ff", lineWidth: 3 });
+    if (mode === "key") du.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_LEFT_EYE, { color: "#9b6aff", lineWidth: 2 }), du.drawConnectors(lm, FaceLandmarker.FACE_LANDMARKS_RIGHT_EYE, { color: "#9b6aff", lineWidth: 2 });
+  }
+  if (hand?.landmarks.length) {
+    du.drawConnectors(hand.landmarks[0], HandLandmarker.HAND_CONNECTIONS, { color: "#36d99a", lineWidth: 3 });
+    du.drawLandmarks(hand.landmarks[0], { color: "#fff", radius: 3 });
+  }
 }
 
+// ================= main loop =================
 function loop() {
   let last = -1;
   const tick = () => {
     if (stream && v.readyState >= 2 && v.currentTime !== last) {
       last = v.currentTime;
-      const now = performance.now(), r = lmk.detectForVideo(v, now);
-      draw(r);
-      if (r.faceLandmarks.length) {
-        const lm = r.faceLandmarks[0], w = v.videoWidth, h = v.videoHeight, face = Math.hypot((lm[234].x - lm[454].x) * w, (lm[234].y - lm[454].y) * h);
-        const d = (i, j) => Math.hypot((lm[i].x - lm[j].x) * w, (lm[i].y - lm[j].y) * h) / face;
-        const due = listening && enc && now - lastSample >= 1000 / FPS - 2; // only crop when a 25 fps sample is due
-        onFrame(due ? mouthCrop(lm, w, h) : null, [d(13, 14), d(61, 291), d(0, 17)], now);
-      } else onFrame(null, null, now);
+      const now = performance.now(), w = v.videoWidth, h = v.videoHeight;
+      const needFace = mode === "lips" || mode === "key", needHand = mode === "hand";
+      const face = needFace && faceLmk ? faceLmk.detectForVideo(v, now) : null;
+      const hand = needHand && handLmk ? handLmk.detectForVideo(v, now) : null;
+      drawOverlay(face, hand);
+      if (listening) {
+        if (mode === "lips" && face?.faceLandmarks.length) lipsFrame(face.faceLandmarks[0], w, h, now);
+        else if (mode === "hand") handFrame(hand?.landmarks[0], now);
+        else if (mode === "key" && face?.faceLandmarks.length) keyFrame(face.faceLandmarks[0], now);
+      }
     }
     requestAnimationFrame(tick);
   };
   tick();
 }
 
+async function ensureModels() {
+  const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  if ((mode === "lips" || mode === "key") && !faceLmk) {
+    const base = { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" };
+    const mk = (d) => FaceLandmarker.createFromOptions(fs, { baseOptions: { ...base, delegate: d }, runningMode: "VIDEO", numFaces: 1 });
+    faceLmk = await mk("GPU").catch(() => mk("CPU"));
+  }
+  if (mode === "hand" && !handLmk) handLmk = await initHands();
+}
+
 async function startCam() {
-  camBusy = true; caption();
+  camBusy = true; status();
   try {
     stream?.getTracks().forEach((t) => t.stop());
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 720 }, height: { ideal: 960 } } });
-    v.srcObject = stream;
-    for (const e of [v, ov]) e.classList.toggle("mirror", facing === "user");
+    v.srcObject = stream; for (const e of [v, ov]) e.classList.toggle("mirror", facing === "user");
     await v.play();
     $("stage").style.aspectRatio = `${v.videoWidth} / ${v.videoHeight}`;
-    if (!lmk) {
-      const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
-      const base = { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" };
-      const mk = (delegate) => FaceLandmarker.createFromOptions(fs, { baseOptions: { ...base, delegate }, runningMode: "VIDEO", numFaces: 1 });
-      lmk = await mk("GPU").catch(() => mk("CPU"));
-      loop();
-    }
+    await ensureModels();
+    if (!loop.started) { loop(); loop.started = true; }
     $("cam").textContent = "Stop"; $("cam").classList.add("on");
-  } catch (e) { st.textContent = "camera error: " + e.message; }
-  camBusy = false; caption();
+  } catch (e) { $("st").textContent = "camera error: " + e.message; }
+  camBusy = false; status();
 }
-$("cam").onclick = () => {
-  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; v.srcObject = null; $("cam").textContent = "Start"; $("cam").classList.remove("on"); }
-  else startCam();
-};
+
+// ================= UI wiring =================
+const add = (t) => { const p = document.createElement("div"); p.textContent = t; $("out").prepend(p); };
+$("cam").onclick = () => { if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; v.srcObject = null; $("cam").textContent = "Start"; $("cam").classList.remove("on"); } else startCam(); };
 $("flip").onclick = () => { facing = facing === "user" ? "environment" : "user"; if (stream) startCam(); };
-$("mode").onclick = () => { mode = mode === "clean" ? "tracking" : "clean"; localStorage.mode = mode; $("mode").textContent = mode === "clean" ? "Clean" : "Tracking"; $("mode").classList.toggle("on", mode === "tracking"); };
+$("overlay").onclick = () => { overlay = !overlay; localStorage.overlay = overlay ? "1" : "0"; $("overlay").classList.toggle("on", overlay); };
+$("overlay").classList.toggle("on", overlay);
+for (const b of $("tabs").children) b.onclick = async () => { setMode(b.dataset.mode); if (stream) { await ensureModels(); } };
 $("go").onclick = async () => {
-  if (!enc) { const b = await kv("readonly", (s) => s.get("model")).catch(() => null); if (b) await loadModel(b).catch((e) => (st.textContent = "model error: " + e.message)); }
-  if (!enc) $("panel").classList.add("open");
-  listening = !!enc && !listening;
-  $("go").classList.toggle("on", listening); $("go").textContent = listening ? "Listening" : "Listen"; caption();
+  if (mode === "lips" && !lip.ready()) { const blob = await lip.kv("readonly", (s) => s.get("model")).catch(() => null); if (blob) { busy = "loading model…"; status(); try { await lip.loadModel(blob); } catch (e) { $("st").textContent = "model error: " + e.message; } busy = ""; } }
+  if (mode === "lips" && !lip.ready()) { $("panel").classList.add("open"); return; }
+  if (mode === "hand" && !H) { $("panel").classList.add("open"); return; }
+  if (!stream) await startCam();
+  listening = !listening; $("go").textContent = listening ? "Stop" : "Listen"; $("go").classList.toggle("on", listening); status();
 };
 $("gear").onclick = () => $("panel").classList.add("open");
 $("close").onclick = () => $("panel").classList.remove("open");
-$("mfile").onchange = async (e) => {
-  const f = e.target.files[0]; if (!f) return;
-  try { await navigator.storage?.persist?.(); await kv("readwrite", (s) => s.put(f, "model")); await loadModel(f); }
-  catch (err) { $("mstat").textContent = "model error: " + err.message; busy = ""; }
-};
-$("mdel").onclick = async () => { await kv("readwrite", (s) => s.delete("model")); enc = dec = null; listening = false; $("mstat").innerHTML = "<small>removed</small>"; };
-$("mode").textContent = mode === "clean" ? "Clean" : "Tracking"; $("mode").classList.toggle("on", mode === "tracking");
-$("smooth").checked = localStorage.smooth === "1"; $("smooth").onchange = () => (localStorage.smooth = $("smooth").checked ? "1" : "0");
+const doSave = () => { const f = rec.download(); add("saved " + f); $("st").textContent = "saved " + f; };
+$("save").onclick = doSave; $("save2").onclick = doSave;
 
-kv("readonly", (s) => s.count("model")).then((n) => { $("mstat").innerHTML = `<small>${n ? "model saved on this phone (loads when you tap Listen)" : "not loaded"}</small>`; }).catch(() => {});
-caption();
-window.lipkit = { recognize, loadModel, smooth, kv, getSessions: () => ({ enc, dec, tokens }) };   // for testing in the console
+$("mfile").onchange = async (e) => { const f = e.target.files[0]; if (!f) return; try { await navigator.storage?.persist?.(); await lip.kv("readwrite", (s) => s.put(f, "model")); busy = "loading model…"; status(); await lip.loadModel(f); $("mstat").innerHTML = "<small>model loaded ✓ (stays on this phone)</small>"; busy = ""; } catch (err) { $("mstat").textContent = "model error: " + err.message; busy = ""; } };
+$("mdel").onclick = async () => { await lip.kv("readwrite", (s) => s.delete("model")); $("mstat").innerHTML = "<small>removed</small>"; };
+
+// calibration: tap the 4 phone corners in the camera view (TL, TR, BR, BL)
+$("calib").onclick = () => { calib = { pts: [] }; $("panel").classList.remove("open"); $("banner").style.display = "block"; $("banner").textContent = "Tap the TOP-LEFT corner of the phone as you see it in the camera."; };
+$("stage").addEventListener("click", (e) => {
+  if (!calib) return;
+  const r = v.getBoundingClientRect(); let x = (e.clientX - r.left) / r.width; if (v.classList.contains("mirror")) x = 1 - x;
+  calib.pts.push([x, (e.clientY - r.top) / r.height]);
+  const names = ["TOP-RIGHT", "BOTTOM-RIGHT", "BOTTOM-LEFT"];
+  if (calib.pts.length < 4) { $("banner").textContent = `Now tap the ${names[calib.pts.length - 1]} corner.`; return; }
+  H = solveHomography(calib.pts, [[0, 0], [1, 0], [1, 1], [0, 1]]); localStorage.handCal = JSON.stringify(H);
+  calib = null; $("banner").style.display = "none"; $("calibStat").textContent = "calibrated ✓"; status();
+});
+
+buildKbd(); setMode(mode);
+$("calibStat").textContent = H ? "calibrated ✓" : "not calibrated";
+lip.kv("readonly", (s) => s.count("model")).then((n) => { $("mstat").innerHTML = `<small>${n ? "model saved on this phone" : "not loaded"}</small>`; }).catch(() => {});
+status();
+window.lipkit = { rec, lip, solveHomography, applyH, TapDetector };
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});

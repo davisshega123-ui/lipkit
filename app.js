@@ -214,7 +214,11 @@ $("go").onclick = async () => {
 };
 $("gear").onclick = () => $("panel").classList.add("open");
 $("close").onclick = () => $("panel").classList.remove("open");
-const doSave = () => { const f = rec.download(); add("saved " + f); $("st").textContent = "saved " + f; };
+// Send to the lipkit CLI if the app is being served by it (same origin /session); else download a file.
+const doSave = async () => {
+  try { const r = await fetch("session", { method: "POST", headers: { "content-type": "text/markdown" }, body: rec.toMarkdown() }); if (r.ok) { add("sent to CLI ✓"); $("st").textContent = "sent to CLI ✓"; return; } } catch {}
+  const f = rec.download(); add("saved " + f); $("st").textContent = "saved " + f;
+};
 $("save").onclick = doSave; $("save2").onclick = doSave;
 
 $("mfile").onchange = async (e) => { const f = e.target.files[0]; if (!f) return; try { await navigator.storage?.persist?.(); await lip.kv("readwrite", (s) => s.put(f, "model")); busy = "loading model…"; status(); await lip.loadModel(f); $("mstat").innerHTML = "<small>model loaded ✓ (stays on this phone)</small>"; busy = ""; } catch (err) { $("mstat").textContent = "model error: " + err.message; busy = ""; } };

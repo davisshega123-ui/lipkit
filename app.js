@@ -12,6 +12,19 @@ const rec = new Recorder();
 
 let mode = localStorage.mode || "lips", facing = "user", overlay = localStorage.overlay === "1";
 let stream = null, faceLmk = null, handLmk = null, listening = false, camBusy = false, busy = "";
+let cliUp = false, lastCorr = ""; // live bridge to the lipkit CLI (Claude's corrections)
+
+// Stream a result to the CLI if it's serving us; once it answers, poll for Claude's corrections.
+async function postEvent(ev) {
+  try { const r = await fetch("event", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(ev) }); if (r.ok && !cliUp) { cliUp = true; pollCorrections(); } } catch {}
+}
+function pollCorrections() {
+  setInterval(async () => {
+    try { const c = await (await fetch("corrections")).json();
+      if (c && c.text && c.text !== lastCorr) { lastCorr = c.text; $("live").textContent = c.text; add("Claude: " + c.text + (c.note ? "  (" + c.note + ")" : "")); }
+    } catch {}
+  }, 2000);
+}
 
 // ---------- lips state ----------
 const LIP = { pre: [], utt: null, queue: [], working: false, mv: 0, prevGeo: null, lastMove: 0, lastSample: 0, run: 0 };
@@ -55,6 +68,7 @@ async function pumpLips() {
     try {
       const { text, conf, fallback, trace } = await lip.recognize(LIP.queue.shift(), { trace: true });
       rec.log("lips", "utterance", { text, conf: +conf.toFixed(3), frames: trace ? undefined : 0, fallback, steps: trace });
+      postEvent({ mode: "lips", type: "utterance", text, conf: +conf.toFixed(3), fallback });
       if (text) { $("last").textContent = $("live").textContent; $("live").textContent = text; add(`"${text}" (${conf.toFixed(2)})`); }
     } catch (e) { $("st").textContent = "error: " + e.message; }
   }
@@ -103,6 +117,7 @@ function handFrame(hand, now) {
   const hit = tap.push([x, y], now);
   if (hit) {
     rec.log("hand", "tap", { mapped: [+x.toFixed(3), +y.toFixed(3)], raw: [+src[0].toFixed(3), +src[1].toFixed(3)], calibrated: !!H, conf: 0.6 });
+    postEvent({ mode: "hand", type: "tap", mapped: [+x.toFixed(3), +y.toFixed(3)], calibrated: !!H });
     ripple(g, x * pw, y * ph, pw);
     $("live").textContent = `tap (${x.toFixed(2)}, ${y.toFixed(2)})`;
     add(`tap (${x.toFixed(2)}, ${y.toFixed(2)})`);
@@ -128,6 +143,7 @@ function keyFrame(lm, now) {
   const visibility = Math.min(1, span * 20) * 0.3;           // honest cap: eye-reflection keystrokes are not readable from a phone cam
   const enough = visibility >= 0.15;
   rec.log("key", "window", { visibility: +visibility.toFixed(3), decision: enough ? "attempted" : "skipped", reason: enough ? "" : "not enough data / visibility for keystrokes" });
+  postEvent({ mode: "key", type: "window", visibility: +visibility.toFixed(3), decision: enough ? "attempted" : "skipped" });
   const b = $("banner");
   if (!enough) { b.style.display = "block"; b.textContent = "Not enough data / visibility to read typing. (On-device, this is expected — the file you save notes it so Claude can confirm.)"; }
   else { b.style.display = "none"; }

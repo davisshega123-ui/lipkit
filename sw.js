@@ -1,5 +1,5 @@
 // Keeps a copy of the app (and the MediaPipe files it loads from CDN) so it opens offline after one visit.
-const V = "lipkit-v6";
+const V = "lipkit-v7";
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(V).then((c) => c.addAll(["./", "index.html", "app.js", "lip.js", "hand.js", "geom.js", "recorder.js", "manifest.webmanifest", "icon.png"])));
   self.skipWaiting();

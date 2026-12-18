@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>lipkit</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon.png">
@@ -8,25 +8,39 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="lipkit">
 <style>
-  body{font:16px system-ui;margin:0;padding:12px;background:#111;color:#eee}
-  video{width:100%;max-height:38vh;background:#000;border-radius:8px}
-  button,select{font:inherit;padding:10px 14px;margin:4px 4px 4px 0;border-radius:8px;border:0;background:#2a6;color:#fff}
-  button.off{background:#444}
+  html,body{margin:0;height:100%;background:#000;color:#fff;font:16px system-ui;overflow:hidden}
+  #stage{position:relative;width:100%;max-height:100dvh;margin:0 auto;aspect-ratio:3/4;background:#111}
+  #v,#ov{position:absolute;inset:0;width:100%;height:100%}
+  .mirror{transform:scaleX(-1)}
+  #bar{position:absolute;top:env(safe-area-inset-top,0);left:0;right:0;display:flex;gap:6px;padding:8px;z-index:3}
+  button{font:inherit;padding:9px 13px;border-radius:20px;border:0;background:#0009;color:#fff;backdrop-filter:blur(6px)}
+  button.on{background:#2a6e}
+  #cap{position:absolute;left:0;right:0;bottom:0;padding:14px 14px calc(14px + env(safe-area-inset-bottom,0));
+       background:linear-gradient(transparent,#000c 40%);z-index:2;min-height:90px}
+  #live{font-size:26px;font-weight:600;line-height:1.25;min-height:1.25em}
+  #last{font-size:16px;opacity:.6;margin-top:4px} #st{font-size:13px;color:#fa5;margin-top:4px}
+  #panel{position:fixed;inset:0;background:#111;z-index:9;overflow:auto;padding:14px;display:none}
+  #panel.open{display:block}
   #cal div{display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px solid #333}
-  #live{font-size:20px;min-height:2em;color:#8cf} #out p{margin:6px 0;font-size:18px}
-  #st{color:#fa5;min-height:1.4em} textarea{width:100%;height:80px;background:#222;color:#eee}
+  #panel button{background:#2a6}  #panel button.off{background:#444}
+  textarea{width:100%;height:90px;background:#222;color:#eee} #out p{margin:6px 0}
 </style></head><body>
-<video id="v" playsinline muted></video>
-<div id="st">loading…</div>
-<button id="cam">1. Start camera</button>
-<select id="face"><option value="user">front cam</option><option value="environment">back cam</option></select>
-<details><summary>2. Calibrate (say the words while the face is in view)</summary><div id="cal"></div>
-  <button id="clr" class="off">Clear calibration</button></details>
-<button id="go" class="off">3. Listen</button>
-<label>pause sensitivity <input id="thr" type="range" min="2" max="30" value="8"></label>
-<h3>Live</h3><div id="live"></div>
-<h3>Sentences</h3><div id="out"></div>
-<details><summary>How you talk (paste text; improves word choice + sentence ends)</summary>
-  <textarea id="corpus" placeholder="Paste messages or notes you wrote…"></textarea></details>
+<div id="stage">
+  <video id="v" playsinline muted></video><canvas id="ov"></canvas>
+  <div id="bar">
+    <button id="cam">Start</button><button id="flip">Flip</button>
+    <button id="mode">Clean</button><button id="go">Listen</button>
+    <button id="gear" style="margin-left:auto">⚙</button>
+  </div>
+  <div id="cap"><div id="live"></div><div id="last"></div><div id="st">loading…</div></div>
+</div>
+<div id="panel">
+  <button id="close">Close ✕</button>
+  <h3>Calibrate (hold each shape while saying the words)</h3><div id="cal"></div>
+  <button id="clr" class="off">Clear calibration</button>
+  <h3>Pause sensitivity</h3><input id="thr" type="range" min="2" max="30" value="8" style="width:100%">
+  <h3>Sentences</h3><div id="out"></div>
+  <h3>How you talk (paste text)</h3><textarea id="corpus" placeholder="Paste messages or notes you wrote…"></textarea>
+</div>
 <script type="module" src="app.js"></script>
 </body></html>

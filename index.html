@@ -15,18 +15,18 @@
   #bar{position:absolute;top:env(safe-area-inset-top,0);left:0;right:0;display:flex;gap:6px;padding:8px;z-index:3}
   button{font:inherit;padding:9px 13px;border-radius:20px;border:0;background:#0009;color:#fff;backdrop-filter:blur(6px)}
   button.on{background:#2a6e}
+  #crop{position:absolute;left:8px;top:64px;z-index:3;width:88px;height:88px;border:2px solid #fc0;display:none}
   #cap{position:absolute;left:0;right:0;bottom:0;padding:14px 14px calc(14px + env(safe-area-inset-bottom,0));
        background:linear-gradient(transparent,#000c 40%);z-index:2;min-height:90px}
   #live{font-size:26px;font-weight:600;line-height:1.25;min-height:1.25em}
   #last{font-size:16px;opacity:.6;margin-top:4px} #st{font-size:13px;color:#fa5;margin-top:4px}
   #panel{position:fixed;inset:0;background:#111;z-index:9;overflow:auto;padding:14px;display:none}
   #panel.open{display:block}
-  #cal div{display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px solid #333}
-  #panel button{background:#2a6}  #panel button.off{background:#444}
-  textarea{width:100%;height:90px;background:#222;color:#eee} #out p{margin:6px 0}
+  #panel button{background:#2a6} #panel button.off{background:#444}
+  #out p{margin:6px 0} small{opacity:.7}
 </style></head><body>
 <div id="stage">
-  <video id="v" playsinline muted></video><canvas id="ov"></canvas>
+  <video id="v" playsinline muted></video><canvas id="ov"></canvas><canvas id="crop" width="88" height="88"></canvas>
   <div id="bar">
     <button id="cam">Start</button><button id="flip">Flip</button>
     <button id="mode">Clean</button><button id="go">Listen</button>
@@ -36,11 +36,16 @@
 </div>
 <div id="panel">
   <button id="close">Close ✕</button>
-  <h3>Calibrate (hold each shape while saying the words)</h3><div id="cal"></div>
-  <button id="clr" class="off">Clear calibration</button>
+  <h3>Lip-reading model</h3>
+  <p id="mstat"><small>not loaded</small></p>
+  <p><small>One time: pick <b>lipmodel.bin</b> (about 300 MB) from your Files app. It stays on this phone.</small></p>
+  <input id="mfile" type="file">
+  <button id="mdel" class="off">Remove model</button>
   <h3>Pause sensitivity</h3><input id="thr" type="range" min="2" max="30" value="8" style="width:100%">
+  <h3>Smooth errors with a small local AI <small>(experimental)</small></h3>
+  <label><input id="smooth" type="checkbox"> on: small open model (SmolLM2 135M, ~140 MB download once, runs on this phone). In my test it sometimes made sentences worse, so it is off by default.</label>
+  <p id="sstat"><small></small></p>
   <h3>Sentences</h3><div id="out"></div>
-  <h3>How you talk (paste text)</h3><textarea id="corpus" placeholder="Paste messages or notes you wrote…"></textarea>
 </div>
 <script type="module" src="app.js"></script>
 </body></html>

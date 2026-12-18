@@ -42,7 +42,7 @@ function status() {
   else if (busy) st.textContent = busy;
   else if (!listening) st.textContent = "tap Listen";
   else if (mode === "lips") st.textContent = lip.ready() ? (LIP.utt ? "reading lips…" : "watching") : "no lip model — open ⚙";
-  else if (mode === "hand") st.textContent = H ? "tracking thumb" : "not calibrated — open ⚙";
+  else if (mode === "hand") st.textContent = "tracking thumb";
   else st.textContent = "watching for typing cues";
   $("recStat") && ($("recStat").textContent = `${rec.session.events.length} events recorded`);
 }
@@ -92,16 +92,17 @@ function handFrame(hand, now) {
   if (p.width !== pw) { p.width = pw; p.height = ph; }
   const g = p.getContext("2d"); g.clearRect(0, 0, pw, ph);
   if (!hand) { tap.push(null, now); return; }
-  const t = hand[THUMB_TIP], src = [t.x, t.y];                 // normalized video coords
-  if (!H) return;                                             // need calibration first
-  let [x, y] = applyH(H, src);                                 // phone 0..1
+  const t = hand[THUMB_TIP];
+  let src = [t.x, t.y];                                        // normalized thumb-tip in frame
+  if (v.classList.contains("mirror")) src = [1 - src[0], src[1]]; // match the selfie view
+  let [x, y] = H ? applyH(H, src) : src;                       // calibrated phone space, else raw frame (no setup)
   x = Math.max(0, Math.min(1, x)); y = Math.max(0, Math.min(1, y));
   // live dot
   g.fillStyle = "rgba(255,255,255,.85)"; g.beginPath(); g.arc(x * pw, y * ph, 9, 0, 7); g.fill();
   g.strokeStyle = "rgba(255,255,255,.3)"; g.beginPath(); g.arc(x * pw, y * ph, 18, 0, 7); g.stroke();
   const hit = tap.push([x, y], now);
   if (hit) {
-    rec.log("hand", "tap", { mapped: [+x.toFixed(3), +y.toFixed(3)], raw: [+src[0].toFixed(3), +src[1].toFixed(3)], conf: 0.6 });
+    rec.log("hand", "tap", { mapped: [+x.toFixed(3), +y.toFixed(3)], raw: [+src[0].toFixed(3), +src[1].toFixed(3)], calibrated: !!H, conf: 0.6 });
     ripple(g, x * pw, y * ph, pw);
     $("live").textContent = `tap (${x.toFixed(2)}, ${y.toFixed(2)})`;
     add(`tap (${x.toFixed(2)}, ${y.toFixed(2)})`);
@@ -208,7 +209,6 @@ for (const b of $("tabs").children) b.onclick = async () => { setMode(b.dataset.
 $("go").onclick = async () => {
   if (mode === "lips" && !lip.ready()) { const blob = await lip.kv("readonly", (s) => s.get("model")).catch(() => null); if (blob) { busy = "loading model…"; status(); try { await lip.loadModel(blob); } catch (e) { $("st").textContent = "model error: " + e.message; } busy = ""; } }
   if (mode === "lips" && !lip.ready()) { $("panel").classList.add("open"); return; }
-  if (mode === "hand" && !H) { $("panel").classList.add("open"); return; }
   if (!stream) await startCam();
   listening = !listening; $("go").textContent = listening ? "Stop" : "Listen"; $("go").classList.toggle("on", listening); status();
 };

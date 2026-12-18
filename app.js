@@ -224,6 +224,9 @@ $("overlay").classList.toggle("on", overlay);
 for (const b of $("tabs").children) b.onclick = async () => { setMode(b.dataset.mode); if (stream) { await ensureModels(); } };
 $("go").onclick = async () => {
   if (mode === "lips" && !lip.ready()) { const blob = await lip.kv("readonly", (s) => s.get("model")).catch(() => null); if (blob) { busy = "loading model…"; status(); try { await lip.loadModel(blob); } catch (e) { $("st").textContent = "model error: " + e.message; } busy = ""; } }
+  if (mode === "lips" && !lip.ready()) { // try the CLI's local copy (served at /lipmodel.bin), cache it for next time
+    try { busy = "loading model from CLI…"; status(); const r = await fetch("lipmodel.bin"); if (r.ok) { const b = await r.blob(); await lip.loadModel(b); await lip.kv("readwrite", (s) => s.put(b, "model")); } } catch {} busy = "";
+  }
   if (mode === "lips" && !lip.ready()) { $("panel").classList.add("open"); return; }
   if (!stream) await startCam();
   listening = !listening; $("go").textContent = listening ? "Stop" : "Listen"; $("go").classList.toggle("on", listening); status();
